@@ -1,208 +1,274 @@
-# AMDGPU reset en RX 570 con Wayland: aislamiento de vídeo Qt/FFmpeg
+# AMDGPU reset on an RX 570 with Wayland: GPU selection and Qt/FFmpeg video isolation
 
-Informe técnico breve y reproducible sobre un reset de una AMD Radeon RX 570
-durante la reproducción de un fondo MP4 en Ryogami, y sobre el workaround
-aplicado para comparar decodificación por software y por hardware.
+Short, reproducible technical report about an AMD Radeon RX 570 reset during
+MP4 wallpaper playback in Ryogami. It documents two separate environment
+patches used during the investigation:
 
-Este repositorio comparte la investigación, la evidencia resumida y un parche
-experimental para que otras personas puedan revisar, reproducir y mejorar el
-aislamiento del problema.
+1. `91-rx570-wayland.conf` — keeps the RX 570 selected as the primary DRM GPU
+   for Wayland/Hyprland in this multi-GPU setup. This is a prerequisite for a
+   controlled test environment, not the main crash workaround.
+2. `92-rx570-wayland-video-safe.conf` — disables Qt Multimedia/FFmpeg hardware
+   video decoding. This is the main beta workaround that reduced the observed
+   RX 570 crash trigger.
 
-**Estado: beta.** El parche está en fase beta y todavía no constituye una
-solución definitiva ni una corrección upstream.
+This repository shares the investigation, summarized evidence, and the two
+separate patches so that others can review, reproduce, and improve the
+isolation of the problem.
 
-## Advertencia de uso
+**Status: beta.** The video workaround is in beta and is not a definitive
+solution or an upstream fix.
 
-El parche se proporciona sin garantías y bajo responsabilidad de quien lo
-aplique. El autor no se hace responsable por pérdida de datos, inestabilidad,
-fallos gráficos, daños de hardware, interrupciones de sesión o cualquier otro
-perjuicio que pudiera producir su uso. Revisá el contenido y mantené disponible
-el rollback antes de aplicarlo.
+## Usage warning
 
-## Resumen
+The patches are provided without guarantees and are used at the user's own
+risk. The author is not responsible for data loss, instability, graphics
+failures, hardware damage, session interruptions, or any other harm that may
+result from using them. Review the contents and keep the rollback procedure
+available before applying either patch.
 
-En CachyOS rolling, con kernel `6.18.68-1-cachyos-lts`, Mesa `26.3.3`,
-Hyprland/Wayland y una AMD Radeon RX 570 Polaris10, un fondo MP4 reproducido
-por `ryogami-live` produjo un timeout real del ring `comp_1.0.1`. AMDGPU
-realizó un reset BACO, reportó pérdida de VRAM y el dispositivo quedó
-temporalmente wedged antes de recuperarse mediante reset. Después fallaron
-`ryogami-live` y Hyprland/Aquamarine.
+## The two patches
 
-La evidencia prioriza una interacción entre la ruta de vídeo acelerado
-Qt/FFmpeg/VA-API, `radeonsi`, DMA-BUF/fences y la presentación DRM/KMS. No
-demuestra todavía si el defecto último está en Ryogami/FFmpeg, Mesa/VA-API,
-DMA-BUF/fences o AMDGPU/kernel.
+| File | Role | What it changes |
+|---|---|---|
+| `91-rx570-wayland.conf` | GPU-selection prerequisite | Selects the RX 570 for Wayland/Hyprland through `AQ_DRM_DEVICES`. It does not fix the crash by itself. |
+| `92-rx570-wayland-video-safe.conf` | Main beta workaround | Disables Qt Multimedia/FFmpeg hardware video decoding while preserving 3D acceleration and the selected GPU. |
 
-El workaround desactiva únicamente la decodificación de vídeo por hardware de
-Qt Multimedia. Conserva la aceleración 3D, Wayland, la selección de la RX 570
-y la resolución de los monitores.
+### 1. GPU-selection prerequisite
 
-## Contexto
-
-- Sistema: CachyOS rolling.
-- Kernel: `6.18.68-1-cachyos-lts`.
-- Mesa: `26.3.3`.
-- GPU afectada: AMD Radeon RX 570 Polaris10, PCI `01:00.0`, `renderD128`, 8 GiB.
-- iGPU presente: AMD Renoir, PCI `05:00.0`, `renderD129`.
-- Sesión: Wayland con Hyprland; Ryogami y Quickshell.
-- Selección de GPU conservada durante las pruebas:
-  `AQ_DRM_DEVICES=/dev/dri/ryoku-gpu-0000-01-00-0`.
-
-## Portabilidad y alcance
-
-El workaround no es exclusivo de CachyOS, pero tampoco es universal ni debe
-aplicarse sin adaptar el entorno. La variable principal puede funcionar en
-otras distribuciones cuando se cumplen estas condiciones:
-
-- la aplicación usa Qt Multimedia 6;
-- Qt Multimedia usa el backend FFmpeg;
-- la versión de Qt respeta `QT_FFMPEG_DECODING_HW_DEVICE_TYPES`.
-
-La ubicación `~/.config/environment.d/` depende de cómo la sesión gráfica
-cargue variables de entorno. En otra distribución puede ser necesario usar el
-mecanismo equivalente del gestor de sesión, un lanzador de aplicaciones o la
-configuración del compositor.
-
-`AQ_DRM_DEVICES=/dev/dri/ryoku-gpu-0000-01-00-0` tampoco es un valor universal:
-solo debe conservarse si ese dispositivo existe y corresponde a la GPU que se
-quiere seleccionar. En otros equipos hay que identificar el render node y el
-mecanismo de selección de GPU correspondiente; no se debe copiar a ciegas.
-
-El workaround no afecta automáticamente a aplicaciones que usen GStreamer,
-Chromium, Firefox, mpv u otros backends de vídeo. Desactivar la decodificación
-por hardware puede aumentar el uso de CPU, el consumo de energía y la carga
-térmica. La aceleración 3D del compositor no se desactiva por este cambio.
-
-## Cronología del incidente principal
-
-Todos los horarios son locales.
-
-- **29/12 23:39:02** — Quickshell terminó con `SIGSEGV` en
-  `QQuickLoader::setSourceUrlHelper()`/`setSource()`. Se clasifica como un
-  incidente QtQuick/QML separado.
-- **23:40:50–23:40:58** — Se observaron 100 fences pendientes de forma
-  sostenida. La RX 570 utilizaba aproximadamente 1,04 GiB de 8 GiB y llegó a
-  60–61 °C; no hay indicios de saturación de VRAM.
-- **23:41:00** — AMDGPU informó timeout de `comp_1.0.1`, con `ryogami-live`
-  como proceso señalado, seguido de inicio de reset y reset BACO.
-- **23:41:01** — Aparecieron `VRAM is lost due to GPU reset`,
-  `device wedged, but recovered through reset` y un VM fault posterior.
-- **23:41:01–23:41:02** — `ryogami-live` terminó dentro de
-  `radeonsi_drv_video.so`; Hyprland terminó después en su ruta de renderizado
-  y Aquamarine.
-- **23:41:02** — Se registró `atomic remove_fb failed with -22` y la sesión
-  gráfica terminó.
-
-## Hipótesis de trabajo
-
-```text
-ryogami-live / Qt Multimedia / FFmpeg / VA-API / radeonsi
-        -> DMA-BUF y fences de presentación DRM/KMS
-        -> trabajo bloqueado en ring comp_1.0.1
-        -> reset BACO y pérdida de VRAM
-        -> recursos gráficos inválidos y VM fault posterior
-        -> caída de Ryogami y después Hyprland/Aquamarine
-```
-
-La hipótesis es una prioridad de aislamiento, no una atribución definitiva.
-El proceso señalado y el coredump de Ryogami apuntan a la ruta de vídeo, pero
-un coredump de aplicación no prueba por sí solo un bug del kernel o de Mesa.
-
-## Workaround aplicado
-
-Archivo de sesión:
-
-```text
-~/.config/environment.d/92-rx570-wayland-video-safe.conf
-```
-
-Contenido:
+`91-rx570-wayland.conf` contains:
 
 ```ini
-# Desactiva los backends de decodificación de vídeo por hardware de Qt FFmpeg.
-# La aceleración 3D y la selección de la RX 570 no se modifican.
+AQ_DRM_DEVICES=/dev/dri/ryoku-gpu-0000-01-00-0
+```
+
+Its purpose is to keep the RX 570 as the selected DRM GPU for the Wayland and
+Hyprland session. It is useful for keeping the GPU fixed during reproduction
+and A/B testing. It is not the main workaround for the `comp_1.0.1` timeout.
+
+This device path is machine-specific. Do not copy it to another system unless
+the path exists and identifies the intended RX 570.
+
+### 2. Main video workaround
+
+`92-rx570-wayland-video-safe.conf` contains:
+
+```ini
 QT_FFMPEG_DECODING_HW_DEVICE_TYPES=,
 ```
 
-La variable afecta a Qt Multimedia con backend FFmpeg; no es una política
-universal para Firefox, Chromium, mpv, GStreamer u otras aplicaciones con
-backends de vídeo diferentes.
+Its purpose is to disable hardware video decoding in Qt Multimedia when it
+uses the FFmpeg backend. This avoids the accelerated video path implicated in
+the observed Ryogami failure while preserving the compositor's 3D
+acceleration, Wayland, and the RX 570 selection from patch 91.
 
-Rollback: eliminar únicamente ese archivo y reiniciar la sesión gráfica para
-que las aplicaciones vuelvan a heredar el entorno anterior.
+The variable does not control video decoding in Firefox, Chromium, mpv, VLC,
+GStreamer, or applications using another video backend. Disabling hardware
+decoding may increase CPU usage, power consumption, and thermal load.
 
-## Comparación pre/post (A/B operacional)
+## Context
 
-### A — Condición original
+- System: CachyOS rolling.
+- Kernel: `6.18.68-1-cachyos-lts`.
+- Mesa: `26.3.3`.
+- Affected GPU: AMD Radeon RX 570 Polaris10, PCI `01:00.0`, `renderD128`, 8 GiB.
+- Present iGPU: AMD Renoir, PCI `05:00.0`, `renderD129`.
+- Session: Wayland with Hyprland; Ryogami and Quickshell.
+- GPU selection preserved during testing by patch 91:
+  `AQ_DRM_DEVICES=/dev/dri/ryoku-gpu-0000-01-00-0`.
 
-- Fondo MP4 activo en Ryogami.
-- Decodificación de vídeo acelerada disponible.
-- Se reprodujo el timeout `comp_1.0.1`, reset BACO, pérdida de VRAM,
-  `device wedged`, faults posteriores y caída de la sesión.
+## Portability and scope
 
-### B — Workaround
+These patches are not exclusive to CachyOS, but they are not universal and
+must be adapted to the target environment.
 
-- Se mantuvieron Wayland, Hyprland, la RX 570 seleccionada y los monitores.
-- Ryogami heredó `QT_FFMPEG_DECODING_HW_DEVICE_TYPES=`.
-- El fondo `motionbgs-5178.mp4` permaneció activo durante aproximadamente
-  120 segundos.
-- No aparecieron GPU faults, ring timeouts, BACO, pérdida de VRAM, coredumps
-  gráficos nuevos ni pérdida visible de señal.
-- Las salidas permanecieron sin cambios: HDMI-A-1 a 1920×1080@60 Hz y DP-3 a
+Patch 91 can work where the compositor honors `AQ_DRM_DEVICES` and the
+specified DRM device path exists. The path is system-specific; identify the
+correct GPU device on another machine instead of copying it blindly.
+
+Patch 92 may work on other distributions when all of the following are true:
+
+- the application uses Qt Multimedia 6;
+- Qt Multimedia uses the FFmpeg backend;
+- the Qt version honors `QT_FFMPEG_DECODING_HW_DEVICE_TYPES`.
+
+The `~/.config/environment.d/` location depends on how the graphical session
+loads environment variables. On another distribution, use the equivalent
+session-manager mechanism, application launcher, or compositor configuration
+as appropriate.
+
+Neither patch changes monitor resolution or refresh rate. Patch 91 controls
+which DRM GPU Wayland/Hyprland selects; patch 92 does not change that
+selection. The patches also do not automatically affect applications using
+GStreamer, Chromium, Firefox, mpv, VLC, or other video backends.
+
+## Installation
+
+Install the files as separate session-environment patches:
+
+```sh
+mkdir -p ~/.config/environment.d
+install -m 644 91-rx570-wayland.conf \
+  ~/.config/environment.d/91-rx570-wayland.conf
+install -m 644 92-rx570-wayland-video-safe.conf \
+  ~/.config/environment.d/92-rx570-wayland-video-safe.conf
+```
+
+Before installing patch 91 on another machine, verify that its
+`AQ_DRM_DEVICES` path exists and identifies the intended GPU. Patch 92 should
+be installed only for applications that use Qt Multimedia with the FFmpeg
+backend.
+
+Restart the graphical session after installation so that Wayland/Hyprland and
+the affected applications inherit the new environment. Do not change the
+monitor configuration as part of this test.
+
+## Rollback
+
+To restore the previous behavior, remove the patches you no longer want and
+restart the graphical session:
+
+```sh
+rm ~/.config/environment.d/92-rx570-wayland-video-safe.conf
+rm ~/.config/environment.d/91-rx570-wayland.conf
+```
+
+Removing patch 92 restores the previous Qt hardware-decoding policy. Removing
+patch 91 returns GPU selection to the session's default behavior and may cause
+Wayland/Hyprland to select a different GPU on a multi-GPU system. If only the
+video workaround is being tested, remove patch 92 while keeping patch 91 so
+the selected GPU remains fixed.
+
+## Timeline of the main incident
+
+All times are local.
+
+- **29/12 23:39:02** — Quickshell terminated with `SIGSEGV` in
+  `QQuickLoader::setSourceUrlHelper()`/`setSource()`. This is classified as a
+  separate QtQuick/QML incident.
+- **23:40:50–23:40:58** — 100 pending fences were observed continuously. The
+  RX 570 was using approximately 1.04 GiB of 8 GiB and reached 60–61 °C; there
+  is no indication of VRAM exhaustion.
+- **23:41:00** — AMDGPU reported a `comp_1.0.1` timeout, with `ryogami-live`
+  as the implicated process, followed by reset start and a BACO reset.
+- **23:41:01** — `VRAM is lost due to GPU reset`,
+  `device wedged, but recovered through reset`, and a subsequent VM fault
+  appeared.
+- **23:41:01–23:41:02** — `ryogami-live` terminated inside
+  `radeonsi_drv_video.so`; Hyprland terminated later in its rendering path
+  and Aquamarine.
+- **23:41:02** — `atomic remove_fb failed with -22` was recorded and the
+  graphical session terminated.
+
+## Working hypothesis
+
+```text
+ryogami-live / Qt Multimedia / FFmpeg / VA-API / radeonsi
+        -> DRM/KMS presentation DMA-BUFs and fences
+        -> work blocked on ring comp_1.0.1
+        -> AMDGPU BACO reset and VRAM loss
+        -> invalid graphics resources and subsequent VM fault
+        -> Ryogami and then Hyprland/Aquamarine failure
+```
+
+This hypothesis is an isolation priority, not a definitive attribution. The
+implicated process and Ryogami coredump point to the video path, but an
+application coredump alone does not prove a kernel or Mesa bug.
+
+## Pre/post comparison (operational A/B)
+
+### A — Original condition
+
+- Patch 91 kept the RX 570 selected for the Wayland/Hyprland session.
+- MP4 wallpaper active in Ryogami.
+- Hardware video decoding available because patch 92 was absent.
+- The `comp_1.0.1` timeout, BACO reset, VRAM loss, `device wedged`, subsequent
+  faults, and session failure occurred.
+
+### B — Main workaround
+
+- Patch 91 remained active, keeping Wayland/Hyprland on the RX 570.
+- Patch 92 made Ryogami inherit `QT_FFMPEG_DECODING_HW_DEVICE_TYPES=`.
+- Wayland, Hyprland, GPU selection, and monitors were kept unchanged.
+- The `motionbgs-5178.mp4` wallpaper remained active for approximately
+  120 seconds.
+- No new `GPU fault`, `ring timeout`, BACO, VRAM loss, or visible signal loss
+  appeared.
+- No new graphics coredumps appeared during the test.
+- Outputs remained unchanged: HDMI-A-1 at 1920×1080@60 Hz and DP-3 at
   1920×1080.
 
-Esta comparación es evidencia de mitigación, no una prueba estadística ni una
-demostración de causalidad. La duración fue corta y aún falta repetirla varias
-veces con un protocolo controlado.
+This comparison is mitigation evidence, not a statistical test or proof of
+causality. The test was short and still needs repeated runs under a controlled
+protocol.
 
-## Suspensión/reanudación y Quickshell: incidente separado
+## Post-workaround validation
 
-Se realizaron dos suspensiones:
+After applying patch 92 while keeping patch 91 active:
+
+- no new `GPU fault` was observed;
+- no new `ring timeout` was observed;
+- no BACO reset was observed;
+- no VRAM loss was observed;
+- no visible signal loss was observed;
+- monitor resolution and refresh rate remained unchanged;
+- two suspend cycles showed no AMDGPU/DRM faults, apart from the normal
+  suspend-related `PCI CONFIG reset`.
+
+The post-workaround video test lasted approximately 120 seconds. This is
+evidence of mitigation, not a guarantee that the issue is permanently solved.
+
+## Suspend/resume and Quickshell: separate incident
+
+Two suspend cycles were performed:
 
 - 11:06:16–11:06:57.
 - 11:13:14–11:20:10.
 
-En ambas se observó únicamente el `PCI CONFIG reset` normal de suspensión; no
-hubo GPU fault, ring timeout, BACO ni pérdida de VRAM. Un monitor AMDGPU/DRM
-privilegiado tampoco registró errores de AMDGPU/DRM durante la segunda.
+Both showed only the normal suspend-related `PCI CONFIG reset`; there was no
+GPU fault, ring timeout, BACO, or VRAM loss. A privileged AMDGPU/DRM monitor
+also recorded no AMDGPU/DRM errors during the second cycle.
 
-Quickshell sí tuvo crashes posteriores al resume en
-`QQuickLoader::setSourceUrlHelper()`, acompañados por avisos QML de contexto
-inválido. El informe menciona ambas GPU, pero eso no demuestra que el crash
-sea un reset de la RX 570. Este problema debe investigarse como una cuestión
-independiente de QtQuick/QML y no mezclarse con el crash de `comp_1.0.1`.
+Quickshell did crash after resume in
+`QQuickLoader::setSourceUrlHelper()`/QtQuick/QML, accompanied by invalid-
+context QML warnings. The report mentions both GPUs, but this does not prove
+that the crash was an RX 570 reset. This must be investigated as an independent
+QtQuick/QML issue and must not be conflated with the severe `comp_1.0.1` RX 570
+crash.
 
-## Limitaciones
+## Limitations
 
-- No se ha aislado aún si la causa última está en Ryogami/FFmpeg,
-  Mesa/VA-API, importación DMA-BUF/fences o AMDGPU/kernel.
-- La prueba post-workaround duró aproximadamente 120 segundos y no constituye
-  una repetición larga o estadísticamente controlada.
-- Falta comparar la misma carga con VA-API fuera de la presentación Wayland.
-- No se incluye un coredump completo, un log completo ni identificadores de
-  procesos, sesiones o rutas personales.
-- Los crashes de Quickshell posteriores a suspensión no fueron corregidos por
-  este workaround y quedan fuera de su alcance.
+- The ultimate cause has not yet been isolated between Ryogami/FFmpeg,
+  Mesa/VA-API, DMA-BUF/fence import, and AMDGPU/the kernel.
+- Patch 91 fixes GPU selection for this test environment but is not a repair
+  for the underlying crash.
+- The post-workaround test lasted approximately 120 seconds and was not a
+  long or statistically controlled repetition.
+- The same workload still needs to be tested with VA-API outside the Wayland
+  presentation path.
+- Patch 92 does not control Firefox, Chromium, mpv, VLC, GStreamer, or other
+  non-Qt/FFmpeg video paths.
+- No complete coredump, complete log, process identifier, session identifier,
+  or unnecessary personal path is included.
+- The post-resume Quickshell crashes were not fixed by these patches and are
+  outside their scope.
 
-## Próximos pasos
+## Next steps
 
-1. Repetir el escenario con y sin el workaround, manteniendo fijos compositor,
-   GPU, monitores y fondo, con varias iteraciones y una ventana de prueba más
-   larga.
-2. Probar el mismo vídeo con decodificación por hardware fuera de la ruta de
-   presentación de Ryogami para separar VA-API de DMA-BUF/fences.
-3. Conservar solo fragmentos sanitizados del journal: versión, ring timeout,
-   reset y proceso implicado; no adjuntar coredumps ni logs completos.
-4. Investigar por separado el crash de QtQuick/QML después de resume, con una
-   reproducción mínima y sin atribuirlo a AMDGPU salvo que aparezca evidencia
-   directa.
-5. Si el fallo se reproduce sin el workaround, preparar un reporte específico
-   para el componente responsable con versiones exactas y una reproducción
-   mínima.
+1. Repeat the scenario with patch 92 present and absent while keeping patch 91,
+   the compositor, GPU, monitors, and wallpaper fixed, using multiple
+   iterations and a longer test window.
+2. Test the same video with hardware decoding outside Ryogami's presentation
+   path to separate VA-API from DMA-BUF/fences.
+3. Keep only sanitized journal excerpts: versions, ring timeout, reset, and
+   implicated process; do not attach coredumps or complete logs.
+4. Investigate the post-resume QtQuick/QML crash separately with a minimal
+   reproduction, without attributing it to AMDGPU unless direct evidence
+   appears.
+5. If the failure reproduces without patch 92, prepare a component-specific
+   report with exact versions and a minimal reproduction.
 
-## Material no incluido
+## Excluded material
 
-Los coredumps, informes completos de Quickshell, logs completos del kernel,
-identificadores de procesos, hashes de coredump, rutas de usuario y capturas
-privadas se conservan localmente y no forman parte de este paquete.
-
+Full coredumps, complete Quickshell reports, complete kernel logs, process
+identifiers, coredump hashes, user paths, and private screenshots remain local
+and are not part of this package.
