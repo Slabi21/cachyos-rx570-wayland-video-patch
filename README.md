@@ -1,19 +1,32 @@
-# AMDGPU reset on an RX 570 with Wayland: GPU selection and Qt/FFmpeg video isolation
+# AMD Radeon RX 570 failure under Wayland: AMDGPU reset investigation and beta workaround
 
-Short, reproducible technical report about an AMD Radeon RX 570 reset during
-MP4 wallpaper playback in Ryogami. It documents two separate environment
-patches used during the investigation:
+Short, reproducible technical report about a serious AMDGPU failure affecting an
+AMD Radeon RX 570 during a Wayland session with Hyprland/Aquamarine. The
+original sequence included a `ring comp_1.0.1 timeout`, BACO/GPU reset, VRAM
+loss, subsequent GPU/VM faults, `radeonsi_drv_video.so` crashes, and later
+Hyprland/Aquamarine failure.
+
+The evidence points to a failure in the RX 570 Wayland/DRM graphics path. An
+MP4 wallpaper running in Ryogami was the reproducible workload that triggered
+the failure; it is not the general subject of this project and is not proven
+to be the root cause.
+
+The current working hypothesis is an interaction between the accelerated
+Qt Multimedia/FFmpeg video path, VA-API/radeonsi, DMA-BUFs, synchronization
+fences, and DRM/KMS presentation.
+
+This repository documents two separate environment patches:
 
 1. `91-rx570-wayland.conf` — keeps the RX 570 selected as the primary DRM GPU
    for Wayland/Hyprland in this multi-GPU setup. This is a prerequisite for a
    controlled test environment, not the main crash workaround.
 2. `92-rx570-wayland-video-safe.conf` — disables Qt Multimedia/FFmpeg hardware
    video decoding. This is the main beta workaround that reduced the observed
-   RX 570 crash trigger.
+   crash trigger while preserving the RX 570 selection and 3D acceleration.
 
-This repository shares the investigation, summarized evidence, and the two
-separate patches so that others can review, reproduce, and improve the
-isolation of the problem.
+This repository shares the investigation, summarized evidence, A/B results, and
+an optional portable AMDGPU/DRM monitor so that others can review, reproduce,
+and improve the isolation of the problem.
 
 **Status: beta.** The video workaround is in beta and is not a definitive
 solution or an upstream fix.
