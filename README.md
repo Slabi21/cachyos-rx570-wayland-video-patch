@@ -138,6 +138,28 @@ Wayland/Hyprland to select a different GPU on a multi-GPU system. If only the
 video workaround is being tested, remove patch 92 while keeping patch 91 so
 the selected GPU remains fixed.
 
+## Compatibility and scope
+
+This project is compatible with Arch Linux and CachyOS, but it is not
+Arch-specific and is not distributed as an Arch package or AUR package.
+
+Patch 92 uses the Qt Multimedia/FFmpeg environment variable
+`QT_FFMPEG_DECODING_HW_DEVICE_TYPES=,`. It may also be tested on other Linux
+distributions where the application uses a compatible Qt FFmpeg backend.
+
+Patch 91 uses `AQ_DRM_DEVICES`, an Aquamarine/Hyprland environment variable.
+It is only relevant to compositors using Aquamarine and must be adapted to the
+user's own stable DRM device path. Do not copy the RX 570 path from this
+repository unchanged.
+
+The `environment.d` installation method requires a systemd user environment.
+The patches do not change kernel packages, Mesa packages, display resolution,
+or refresh rate.
+
+The portable monitor is a Linux diagnostic tool. It requires Bash, systemd,
+sudo, journal access, and the relevant AMDGPU/DRM interfaces. It is not a
+universal fix and does not guarantee recovery from GPU hangs.
+
 ## Portable AMDGPU/DRM test monitor
 
 This repository also includes an optional diagnostic monitor under
