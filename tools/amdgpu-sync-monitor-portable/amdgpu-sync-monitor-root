@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+usage() {
+    echo "Usage: $0 --output DIR --uid UID --gid GID --card cardN [--duration SEC] [--interval SEC]" >&2
+    exit 2
+}
+
+[[ "$EUID" -eq 0 ]] || { echo 'This helper must run as root.' >&2; exit 3; }
+
+output=''
+target_uid=''
+target_gid=''
+card=''
+duration=0
+interval=1
+while (($#)); do
+    case "$1" in
+        --output) output="${2:-}"; shift 2 ;;
+        --uid) target_uid="${2:-}"; shift 2 ;;
+        --gid) target_gid="${2:-}"; shift 2 ;;
+        --card) card="${2:-}"; shift 2 ;;
+        --duration) duration="${2:-}"; shift 2 ;;
+        --interval) interval="${2:-}"; shift 2 ;;
+        *) usage ;;
+    esac
+done
+
+[[ -n "$output" && -n "$target_uid" && -n "$target_gid" && -n "$card" ]] || usage
+[[ "$target_uid" =~ ^[0-9]+$ && "$target_gid" =~ ^[0-9]+$ ]] || usage
+[[ "$duration" =~ ^[0-9]+$ ]] || usage
+[[ "$interval" =~ ^([0-9]+([.][0-9]+)?|[.][0-9]+)$ ]] || usage
+
+device="/sys/class/drm/$card/device"
+[[ -d "$device" ]] || { echo "Device does not exist: $device" >&2; exit 4; }
+minor="${card#card}"
+debug_dir="/sys/kernel/debug/dri/$minor"
+render_node=''
+for render_path in /sys/class/drm/renderD[0-9]*; do
+    [[ -e "$render_path/device" ]] || continue
+    if [[ "$(readlink -f "$render_path/device" 2>/dev/null)" == "$(readlink -f "$device" 2>/dev/null)" ]]; then
+        render_node="${render_path##*/}"
+        break
+    fi
+done
+
+mkdir -p "$output"
+chmod 0755 "$output"
+start_iso="$(date --iso-8601=seconds)"
+stamp="$(date +%Y%m%d_%H%M%S)"
+runlog="$output/root-monitor-$stamp"
+mkdir -p "$runlog"
+ln -sfn "$runlog" "$output/current"
+
+printf 'start=%s\ncard=%s\nrender=%s\ndevice=%s\ndebugfs_dri=%s\nuid=%s\ngid=%s\nduration=%s\ninterval=%s\n' \
+    "$start_iso" "$card" "${render_node:-UNAVAILABLE}" "$device" "$debug_dir" \
+    "$target_uid" "$target_gid" "$duration" "$interval" > "$runlog/meta.txt"
+
+tracefs=''
+tracefs_mounted_by_us=0
+debugfs_mounted_by_us=0
+trace_pid=''
+kernel_pid=''
+cleaned=0
+old_tracing_on=1
+declare -a enabled_events=()
+
+read_sysfs() {
+    local name="$1" path="$device/$name" value
+    if [[ -r "$path" ]] && value="$(cat "$path" 2>/dev/null)"; then
+        printf '%s' "$value"
+    else
+        printf 'NA'
+    fi
+}
+
+to_mb() {
+    [[ "$1" =~ ^[0-9]+$ ]] && echo $((10#$1 / 1048576)) || echo NA
+}
+
+find_debugfs() {
+    [[ -d "$debug_dir" ]] && return
+    if [[ -d /sys/kernel/debug && -w /sys/kernel/debug ]] && ! mountpoint -q /sys/kernel/debug; then
+        if mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null; then
+            debugfs_mounted_by_us=1
+        fi
+    fi
+}
+
+find_tracefs() {
+    local candidate
+    for candidate in /sys/kernel/tracing /sys/kernel/debug/tracing; do
+        if [[ -d "$candidate/events" && -r "$candidate/trace_pipe" ]]; then
+            tracefs="$candidate"
+            return
+        fi
+    done
+    if [[ -d /sys/kernel/tracing && -w /sys/kernel/tracing ]] && ! mountpoint -q /sys/kernel/tracing; then
+        if mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null; then
+            tracefs=/sys/kernel/tracing
+            tracefs_mounted_by_us=1
+        fi
+    fi
+}
+
+capture_debugfs() {
+    local label="$1" name
+    for name in amdgpu_pm_info amdgpu_fence_info amdgpu_vm_info amdgpu_gem_info; do
+        if [[ -r "$debug_dir/$name" ]]; then
+            {
+                printf '\n===== %s %s =====\n' "$(date --iso-8601=seconds)" "$name"
+                cat "$debug_dir/$name"
+            } >> "$runlog/debugfs-$name.log" 2>&1 || true
+        else
+            printf '%s %s unavailable\n' "$(date --iso-8601=seconds)" "$name" >> "$runlog/debugfs-unavailable.log"
+        fi
+    done
+    printf '%s snapshot=%s\n' "$(date --iso-8601=seconds)" "$label" >> "$runlog/events.log"
+}
+
+capture_clients() {
+    {
+        printf '\n===== %s =====\n' "$(date --iso-8601=seconds)"
+        if command -v fuser >/dev/null 2>&1; then
+            if [[ -n "$render_node" ]]; then
+                fuser -v "/dev/dri/$card" "/dev/dri/$render_node" 2>&1 || true
+            else
+                fuser -v "/dev/dri/$card" 2>&1 || true
+            fi
+        else
+            echo 'fuser unavailable'
+        fi
+    } >> "$runlog/drm-clients.log"
+}
+
+temperature() {
+    local value path
+    for path in "$device"/hwmon/hwmon*/temp1_input; do
+        [[ -r "$path" ]] || continue
+        value="$(cat "$path" 2>/dev/null || true)"
+        [[ "$value" =~ ^[0-9]+$ ]] && printf 'temp1=%s' "$value" && return
+    done
+    printf 'temp1=NA'
+}
+
+capture_metrics() {
+    local now="$1" busy vram_used vram_total gtt_used gtt_total runtime power temp
+    busy="$(read_sysfs gpu_busy_percent)"
+    vram_used="$(read_sysfs mem_info_vram_used)"
+    vram_total="$(read_sysfs mem_info_vram_total)"
+    gtt_used="$(read_sysfs mem_info_gtt_used)"
+    gtt_total="$(read_sysfs mem_info_gtt_total)"
+    runtime="$(read_sysfs power/runtime_status)"
+    power="$(read_sysfs power_dpm_force_performance_level)"
+    temp="$(temperature)"
+    printf '%s busy=%s%% vram=%s/%sMiB gtt=%s/%sMiB runtime=%s dpm=%s %s\n' \
+        "$now" "$busy" "$(to_mb "$vram_used")" "$(to_mb "$vram_total")" \
+        "$(to_mb "$gtt_used")" "$(to_mb "$gtt_total")" "$runtime" "$power" "$temp" \
+        | tee -a "$runlog/live.log"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$now" "$busy" "$vram_used" "$vram_total" "$gtt_used" "$gtt_total" \
+        "$runtime" "$power" "$temp" >> "$runlog/metrics.tsv"
+}
+
+incident_line() {
+    grep -Eiq 'gpu fault|vm protection|vm fault|ring .*timeout|gpu reset|baco|vram is lost|device wedged|amdgpu.*error|fence.*error|atomic remove_fb' <<< "$1"
+}
+
+kernel_reader() {
+    journalctl -k --since="$start_iso" -f -o short-iso 2>&1 |
+        while IFS= read -r line; do
+            printf '%s\n' "$line" >> "$runlog/kernel-live.log"
+            if incident_line "$line"; then
+                printf '%s\n' "$line" >> "$runlog/incident-events.log"
+                capture_debugfs kernel-event
+                capture_clients
+            fi
+        done
+}
+
+enable_tracing() {
+    find_debugfs
+    find_tracefs
+    if [[ -z "$tracefs" ]]; then
+        echo 'tracefs unavailable; continuing with debugfs/journal/sysfs' | tee "$runlog/trace-status.txt"
+        return
+    fi
+    old_tracing_on="$(cat "$tracefs/tracing_on" 2>/dev/null || echo 1)"
+    printf 'tracefs=%s\nold_tracing_on=%s\n' "$tracefs" "$old_tracing_on" > "$runlog/trace-status.txt"
+    local spec path old
+    for spec in \
+        drm/drm_sched_job_queue \
+        drm/drm_sched_job_run \
+        drm/drm_sched_job_done \
+        drm/drm_sched_job_unschedulable \
+        dma_fence/dma_fence_emit \
+        dma_fence/dma_fence_signaled \
+        dma_fence/dma_fence_wait_start \
+        dma_fence/dma_fence_wait_end \
+        amdgpu/amdgpu_cs_ioctl \
+        amdgpu/amdgpu_sched_run_job; do
+        path="$tracefs/events/$spec/enable"
+        if [[ -w "$path" ]]; then
+            old="$(cat "$path" 2>/dev/null || echo 0)"
+            if [[ "$old" != 1 ]]; then
+                echo 1 > "$path"
+                enabled_events+=("$path")
+            fi
+            printf 'enabled=%s old=%s\n' "$spec" "$old" >> "$runlog/trace-status.txt"
+        else
+            printf 'unavailable=%s\n' "$spec" >> "$runlog/trace-status.txt"
+        fi
+    done
+    echo 1 > "$tracefs/tracing_on"
+    cat "$tracefs/trace_pipe" >> "$runlog/trace.log" 2>&1 &
+    trace_pid="$!"
+    printf 'trace-reader-pid=%s\n' "$trace_pid" >> "$runlog/trace-status.txt"
+}
+
+cleanup() {
+    (( cleaned == 1 )) && return
+    cleaned=1
+    set +e
+    [[ -n "$trace_pid" ]] && kill "$trace_pid" 2>/dev/null
+    [[ -n "$kernel_pid" ]] && kill "$kernel_pid" 2>/dev/null
+    for path in "${enabled_events[@]:-}"; do echo 0 > "$path" 2>/dev/null; done
+    [[ -n "$tracefs" && -w "$tracefs/tracing_on" ]] && echo "$old_tracing_on" > "$tracefs/tracing_on"
+    [[ "$tracefs_mounted_by_us" == 1 ]] && umount /sys/kernel/tracing 2>/dev/null
+    [[ "$debugfs_mounted_by_us" == 1 ]] && umount /sys/kernel/debug 2>/dev/null
+    [[ -n "$trace_pid" ]] && wait "$trace_pid" 2>/dev/null
+    [[ -n "$kernel_pid" ]] && wait "$kernel_pid" 2>/dev/null
+    command -v coredumpctl >/dev/null 2>&1 && \
+        coredumpctl list --since "$start_iso" --no-pager > "$runlog/coredumps-at-session-end.log" 2>&1
+    journalctl -k --since="$start_iso" --no-pager > "$runlog/kernel-at-session-end.log" 2>&1
+    printf 'end=%s\n' "$(date --iso-8601=seconds)" >> "$runlog/meta.txt"
+    chown -R "$target_uid:$target_gid" "$runlog" 2>/dev/null || true
+    echo "Log saved to: $runlog"
+}
+trap cleanup EXIT INT TERM HUP
+
+enable_tracing
+capture_debugfs start
+capture_clients
+printf 'timestamp\tbusy_percent\tvram_used\tvram_total\tgtt_used\tgtt_total\truntime\tdpm\ttemperature\n' > "$runlog/metrics.tsv"
+kernel_reader &
+kernel_pid="$!"
+
+deadline=0
+if (( duration > 0 )); then deadline=$(( $(date +%s) + duration )); fi
+tick=0
+while :; do
+    capture_metrics "$(date --iso-8601=seconds)"
+    (( tick += 1 ))
+    (( tick % 5 == 0 )) && capture_clients
+    (( tick % 30 == 0 )) && capture_debugfs periodic
+    if (( deadline > 0 && $(date +%s) >= deadline )); then break; fi
+    sleep "$interval"
+done

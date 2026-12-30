@@ -138,6 +138,38 @@ Wayland/Hyprland to select a different GPU on a multi-GPU system. If only the
 video workaround is being tested, remove patch 92 while keeping patch 91 so
 the selected GPU remains fixed.
 
+## Portable AMDGPU/DRM test monitor
+
+This repository also includes an optional diagnostic monitor under
+`tools/amdgpu-sync-monitor-portable/`. It is a test instrument, not a third
+patch and not a crash fix. It records AMDGPU/DRM evidence while the A/B tests
+are running: sysfs metrics, debugfs snapshots, DRM clients, tracefs events,
+kernel journal lines, and coredump metadata.
+
+The monitor is portable across Linux systems with AMDGPU, but availability of
+debugfs, tracefs, journal access, and individual counters depends on the kernel
+and the user's permissions. It runs through a temporary systemd service and
+does not install a permanent service or change AMDGPU parameters.
+
+From the monitor directory:
+
+```sh
+cd tools/amdgpu-sync-monitor-portable
+chmod +x amdgpu-sync-monitor amdgpu-sync-monitor-root
+./amdgpu-sync-monitor doctor
+./amdgpu-sync-monitor start --pci 0000:01:00.0 --duration 300
+```
+
+Use `--duration 0` for a capture that continues until
+`./amdgpu-sync-monitor stop`. Keep patch 91 active in both A/B runs so that
+the RX 570 remains selected. Run the baseline without patch 92, then install
+patch 92, restart the graphical session, and repeat the same workload.
+
+Monitor output is intentionally excluded from the public package. Raw output
+may contain process names, usernames, paths, device identifiers, kernel logs,
+and coredump metadata. Sanitize every result before sharing it; never upload
+the generated log directory or complete logs.
+
 ## Timeline of the main incident
 
 All times are local.

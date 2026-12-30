@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+root_helper="$script_dir/amdgpu-sync-monitor-root"
+unit="amdgpu-sync-monitor-portable.service"
+action="${1:-help}"
+shift || true
+
+usage() {
+    cat <<'EOF'
+Portable AMDGPU/DRM monitor
+
+Usage:
+  ./amdgpu-sync-monitor doctor
+  ./amdgpu-sync-monitor start [options]
+  ./amdgpu-sync-monitor stop
+  ./amdgpu-sync-monitor status
+  ./amdgpu-sync-monitor logs
+
+Start options:
+  --duration SEC       Duration; 0 keeps capturing until stopped.
+  --interval SEC       Metrics interval; default: 1.
+  --output DIR         Results root directory.
+  --card cardN         Select an explicit DRM card.
+  --pci 0000:BB:DD.F   Select a GPU by PCI address.
+
+By default, selects the AMDGPU device with the most VRAM.
+EOF
+}
+
+die() {
+    echo "amdgpu-sync-monitor: $*" >&2
+    exit 2
+}
+
+need_command() {
+    command -v "$1" >/dev/null 2>&1 || die "required command is missing: $1"
+}
+
+card_device() {
+    printf '/sys/class/drm/%s/device' "$1"
+}
+
+card_pci() {
+    readlink -f "$(card_device "$1")" 2>/dev/null | sed -n 's#^.*/\(0000:[0-9a-fA-F:.]*\)$#\1#p'
+}
+
+card_vram() {
+    local value
+    value="$(cat "$(card_device "$1")/mem_info_vram_total" 2>/dev/null || echo 0)"
+    [[ "$value" =~ ^[0-9]+$ ]] || value=0
+    printf '%s' "$value"
+}
+
+valid_card() {
+    local device
+    device="$(card_device "$1")"
+    [[ -d "$device" && -r "$device/vendor" && "$(cat "$device/vendor")" == 0x1002 ]]
+}
+
+resolve_card() {
+    local requested_card="${1:-}" requested_pci="${2:-}" card pci vram
+    if [[ -n "$requested_card" ]]; then
+        valid_card "$requested_card" || die "not a valid AMDGPU card: $requested_card"
+        printf '%s' "$requested_card"
+        return
+    fi
+    if [[ -n "$requested_pci" ]]; then
+        for card_path in /sys/class/drm/card[0-9]*; do
+            [[ -d "$card_path" ]] || continue
+            card="${card_path##*/}"
+            valid_card "$card" || continue
+            pci="$(card_pci "$card")"
+            if [[ "$pci" == "$requested_pci" ]]; then
+                printf '%s' "$card"
+                return
+            fi
+        done
+        die "no AMDGPU card found for PCI $requested_pci"
+    fi
+    local best="" best_vram=0
+    for card_path in /sys/class/drm/card[0-9]*; do
+        [[ -d "$card_path" ]] || continue
+        card="${card_path##*/}"
+        valid_card "$card" || continue
+        vram="$(card_vram "$card")"
+        if (( vram > best_vram )); then
+            best="$card"
+            best_vram="$vram"
+        fi
+    done
+    [[ -n "$best" ]] || die "no AMDGPU device found in /sys/class/drm"
+    printf '%s' "$best"
+}
+
+doctor() {
+    for command_name in bash date find journalctl systemd-run systemctl sudo; do
+        need_command "$command_name"
+    done
+    [[ -x "$root_helper" ]] || die "helper is missing or not executable: $root_helper"
+    local card pci vram
+    card="$(resolve_card)"
+    pci="$(card_pci "$card")"
+    vram="$(card_vram "$card")"
+    printf 'OK\ncard=%s\npci=%s\nvram_bytes=%s\ndevice=%s\n' \
+        "$card" "$pci" "$vram" "$(card_device "$card")"
+}
+
+[[ -x "$root_helper" ]] || die "helper is missing or not executable: $root_helper"
+
+case "$action" in
+    help|--help|-h)
+        usage
+        ;;
+    doctor)
+        doctor
+        ;;
+    start)
+        duration=0
+        interval=1
+        output_root="$(pwd -P)/amdgpu-sync-monitor_logs"
+        selected_card=''
+        selected_pci=''
+        while (($#)); do
+            case "$1" in
+                --duration) duration="${2:-}"; shift 2 ;;
+                --interval) interval="${2:-}"; shift 2 ;;
+                --output) output_root="${2:-}"; shift 2 ;;
+                --card) selected_card="${2:-}"; shift 2 ;;
+                --pci) selected_pci="${2:-}"; shift 2 ;;
+                *) die "unknown option: $1" ;;
+            esac
+        done
+        [[ "$duration" =~ ^[0-9]+$ ]] || die '--duration must be an integer >= 0'
+        [[ "$interval" =~ ^([0-9]+([.][0-9]+)?|[.][0-9]+)$ ]] || die '--interval must be greater than zero'
+        [[ "$interval" != 0 && "$interval" != 0.0 ]] || die '--interval must be greater than zero'
+        for command_name in sudo systemd-run systemctl journalctl; do
+            need_command "$command_name"
+        done
+        card="$(resolve_card "$selected_card" "$selected_pci")"
+        [[ -n "$output_root" ]] || die '--output cannot be empty'
+        if [[ "$output_root" != /* ]]; then
+            output_root="$(pwd -P)/$output_root"
+        fi
+        mkdir -p "$output_root"
+        run_dir="$output_root/session_$(date +%Y%m%d_%H%M%S)"
+        mkdir -p "$run_dir"
+        if sudo systemctl is-active --quiet "$unit"; then
+            die "a capture is already active; use '$0 logs' or '$0 stop'"
+        fi
+        echo "Selected GPU: $card ($(card_pci "$card"))"
+        echo "Results: $run_dir"
+        echo "The capture will run as a temporary service and survive this terminal closing."
+        sudo -v
+        uid="$(id -u)"
+        gid="$(id -g)"
+        sudo systemd-run \
+            --unit="$unit" \
+            --collect \
+            --property=KillMode=control-group \
+            --property=TimeoutStopSec=15s \
+            "$root_helper" \
+            --output "$run_dir" \
+            --uid "$uid" \
+            --gid "$gid" \
+            --card "$card" \
+            --duration "$duration" \
+            --interval "$interval"
+        echo "Monitor active. Ctrl+C only closes the view; '$0 stop' stops the capture."
+        exec sudo journalctl -fu "$unit" -o cat
+        ;;
+    stop)
+        need_command sudo
+        sudo systemctl stop "$unit"
+        ;;
+    status)
+        need_command sudo
+        sudo systemctl --no-pager --full status "$unit"
+        ;;
+    logs)
+        need_command sudo
+        exec sudo journalctl -fu "$unit" -o cat
+        ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac
